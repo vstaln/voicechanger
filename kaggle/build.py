@@ -13,7 +13,7 @@ print("ort providers", ort.get_available_providers(), flush=True)
 assert "CUDAExecutionProvider" in ort.get_available_providers(), "no CUDA EP for onnxruntime"
 fetch("https://huggingface.co/Scicom-intl/rmvpe-onnx/resolve/main/rmvpe.onnx", "/kaggle/code/models/rmvpe.onnx")
 if not os.path.exists("/tmp/libri/done"):
-    sh("mkdir -p /tmp/libri && curl -sL https://us.openslr.org/resources/141/train_clean_100.tar.gz | tar -xz -C /tmp/libri && touch /tmp/libri/done")
+    sh("mkdir -p /tmp/libri && curl -sL https://www.openslr.org/resources/141/train_clean_100.tar.gz | tar -xz -C /tmp/libri && touch /tmp/libri/done")
 import glob
 prev = sorted(glob.glob("/kaggle/input/**/enc_last.pt", recursive=True))
 os.makedirs("/kaggle/working/out", exist_ok=True)
