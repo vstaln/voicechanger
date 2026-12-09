@@ -1,26 +1,25 @@
-import argparse, glob, math, os, random, time
+import argparse, math, os, time
 import numpy as np
 import soundfile as sf
 import torch
-import torch.nn.functional as F
+import torchaudio
 from torch.utils.data import Dataset, DataLoader
-from transformers import HubertModel
 from vocos.discriminators import MultiPeriodDiscriminator, MultiResolutionDiscriminator
 from vocos.loss import DiscriminatorLoss, GeneratorLoss, FeatureMatchingLoss, MelSpecReconstructionLoss
-from model import Generator, SR, SR_IN, HOP, n_frames, align_content, frame_energy, f0_to_frames
+from model import Encoder, Generator, SR, HOP, n_frames, causal_spec, causal_energy, decode_pitch
 
-N = 16128
-N16 = N * SR_IN // SR
+N = 63 * HOP
 T = n_frames(N)
-CTXL = SR_IN
-CTXR = SR_IN // 10
+CTXF = 96
+GCTX = 32
 K = 4
+DEV = "cuda" if torch.cuda.is_available() else "cpu"
 
 
 class Clips(Dataset):
     def __init__(self, root, ids):
         self.root = root
-        self.ids = [(i, n) for i, n in ids if n >= N + 768]
+        self.ids = [(i, n) for i, n in ids if n >= N + 2 * HOP]
         self.w = np.array([n for _, n in self.ids], dtype=np.float64)
         self.w /= self.w.sum()
 
@@ -29,46 +28,49 @@ class Clips(Dataset):
 
     def __getitem__(self, _):
         i, n = self.ids[np.random.choice(len(self.ids), p=self.w)]
-        m = np.random.randint(0, (n - N) // 768)
-        s, s16, f = 768 * m, 512 * m, 3 * m
+        m = np.random.randint(0, (n - N) // HOP)
+        s = m * HOP
         y = np.load(f"{self.root}/clean/{i}.npy", mmap_mode="r")[s:s + N].astype(np.float32) / 32767
         x = np.load(f"{self.root}/pert/{i}_{np.random.randint(K)}.npy", mmap_mode="r")
-        lo, hi = s16 - CTXL, s16 + N16 + CTXR
-        win = np.zeros(hi - lo, np.float32)
-        a, b = max(lo, 0), min(hi, len(x))
-        win[a - lo:b - lo] = x[a:b].astype(np.float32) / 32767
-        f0 = np.load(f"{self.root}/f0/{i}.npy", mmap_mode="r")[f:f + T].astype(np.float32)
-        g = 10 ** (np.random.uniform(-10, 6) / 20)
-        return torch.from_numpy(y * g), torch.from_numpy(win * g), torch.from_numpy(f0)
+        lo = s - CTXF * HOP
+        xw = np.zeros(CTXF * HOP + N, np.float32)
+        xw[max(0, -lo):] = x[max(0, lo): s + N].astype(np.float32) / 32767
+        f0 = np.load(f"{self.root}/f0/{i}.npy", mmap_mode="r")
+        fw = np.zeros(GCTX + T, np.float32)
+        fw[max(0, GCTX - m):] = f0[max(0, m - GCTX): m + T]
+        g = 10 ** (np.random.uniform(-12, 6) / 20)
+        return torch.from_numpy(y * g), torch.from_numpy(xw * g), torch.from_numpy(fw)
 
 
-def content_of(hubert, x16):
-    return hubert(x16).last_hidden_state.transpose(1, 2).float()
+def generate(G, E, xw, fw):
+    with torch.no_grad():
+        h = E(causal_spec(xw))[0][..., CTXF - GCTX: CTXF + T]
+        e = causal_energy(xw)[..., CTXF - GCTX: CTXF + T]
+    y = G.synth(h, fw, e)
+    return y[:, GCTX * HOP: GCTX * HOP + N]
 
 
 @torch.no_grad()
-def convert(G, hubert, tracker, x16, shift):
-    f0, _ = tracker(x16)
-    dev = next(G.parameters()).device
-    t = torch.from_numpy(x16)[None].to(dev)
-    nt = n_frames(len(x16) * SR // SR_IN)
-    f0 = f0_to_frames(f0 * 2 ** (shift / 12), nt)[None].to(dev)
-    c = align_content(content_of(hubert, t.to(next(hubert.parameters()).dtype)), nt, 0)
-    return G(c, f0, frame_energy(t, nt, 0))[0].cpu().numpy()
+def convert(G, E, x, shift):
+    t = torch.from_numpy(x)[None].to(DEV)
+    h, _, pl, _ = E(causal_spec(t))
+    f0 = decode_pitch(pl) * 2 ** (shift / 12)
+    return G.synth(h, f0, causal_energy(t))[0].cpu().numpy()
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("data")
     ap.add_argument("out")
-    ap.add_argument("--resume", default="")
+    ap.add_argument("--encoder", required=True)
     ap.add_argument("--vocos", required=True)
     ap.add_argument("--eval", nargs="*", default=[])
-    ap.add_argument("--steps", type=int, default=200000)
-    ap.add_argument("--hours", type=float, default=11.3)
+    ap.add_argument("--shifts", nargs="*", type=float, default=[7, 12])
+    ap.add_argument("--steps", type=int, default=100000)
+    ap.add_argument("--hours", type=float, default=11.0)
     ap.add_argument("--bs", type=int, default=16)
     ap.add_argument("--lr", type=float, default=2e-4)
-    ap.add_argument("--mel_only", type=int, default=2000)
+    ap.add_argument("--mel_only", type=int, default=3000)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--ckpt_every", type=int, default=2000)
     ap.add_argument("--eval_every", type=int, default=5000)
@@ -76,45 +78,42 @@ def main():
     t0 = time.time()
     os.makedirs(f"{a.out}/samples", exist_ok=True)
     ids = [tuple(map(int, l.split())) for l in open(f"{a.data}/index.tsv")]
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    G = Generator().to(dev)
-    mpd, mrd = MultiPeriodDiscriminator().to(dev), MultiResolutionDiscriminator().to(dev)
+    E = Encoder().to(DEV).eval()
+    E.load_state_dict(torch.load(a.encoder, map_location=DEV, weights_only=True))
+    for p in E.parameters():
+        p.requires_grad_(False)
+    G = Generator().to(DEV)
+    mpd, mrd = MultiPeriodDiscriminator().to(DEV), MultiResolutionDiscriminator().to(DEV)
     oG = torch.optim.AdamW(G.parameters(), a.lr, betas=(0.8, 0.9))
     oD = torch.optim.AdamW(list(mpd.parameters()) + list(mrd.parameters()), a.lr, betas=(0.8, 0.9))
     step = 0
-    ck = a.resume if a.resume else (f"{a.out}/last.pt" if os.path.exists(f"{a.out}/last.pt") else "")
-    if ck:
-        st = torch.load(ck, map_location=dev, weights_only=True)
+    if os.path.exists(f"{a.out}/last.pt"):
+        st = torch.load(f"{a.out}/last.pt", map_location=DEV, weights_only=True)
         G.load_state_dict(st["G"]); mpd.load_state_dict(st["mpd"]); mrd.load_state_dict(st["mrd"])
         oG.load_state_dict(st["oG"]); oD.load_state_dict(st["oD"]); step = st["step"]
-        print("resumed", ck, "at", step, flush=True)
+        print("resumed at", step, flush=True)
     else:
-        G.load_vocos(torch.load(a.vocos, map_location=dev, weights_only=True))
+        G.load_vocos(torch.load(a.vocos, map_location=DEV, weights_only=True))
     sched = lambda s: 0.5 * (1 + math.cos(math.pi * min(s, a.steps) / a.steps)) * 0.95 + 0.05
-    hubert = HubertModel.from_pretrained("facebook/hubert-base-ls960", num_hidden_layers=7).to(dev).eval()
-    hubert = hubert.half() if dev == "cuda" else hubert
-    for p in hubert.parameters():
-        p.requires_grad_(False)
-    mel_loss, gl, dl, fm = MelSpecReconstructionLoss().to(dev), GeneratorLoss(), DiscriminatorLoss(), FeatureMatchingLoss()
-    dl_ = DataLoader(Clips(a.data, ids), batch_size=a.bs, num_workers=a.workers, pin_memory=True, persistent_workers=a.workers > 0)
-    tracker = None
+    mel_loss, gl, dl, fm = MelSpecReconstructionLoss().to(DEV), GeneratorLoss(), DiscriminatorLoss(), FeatureMatchingLoss()
+    loader = DataLoader(Clips(a.data, ids), batch_size=a.bs, num_workers=a.workers, pin_memory=True, persistent_workers=a.workers > 0)
     evals = []
     for p in a.eval:
         x, r = sf.read(p, dtype="float32", always_2d=True)
-        import torchaudio
-        evals.append((os.path.basename(p).rsplit(".", 1)[0], torchaudio.functional.resample(torch.from_numpy(x.mean(1)), r, SR_IN).numpy()))
+        x = torch.from_numpy(x.mean(1))
+        x = torchaudio.functional.resample(x, r, SR) if r != SR else x
+        evals.append((os.path.basename(p).rsplit(".", 1)[0], (x / (x.abs().max() + 1e-8) * 0.5).numpy()))
+    save = lambda: (torch.save({"G": G.state_dict(), "mpd": mpd.state_dict(), "mrd": mrd.state_dict(), "oG": oG.state_dict(), "oD": oD.state_dict(), "step": step}, f"{a.out}/last.pt.tmp"),
+                    os.replace(f"{a.out}/last.pt.tmp", f"{a.out}/last.pt"), torch.save(G.state_dict(), f"{a.out}/G.pt"))
     log = {}
-    for y, x16, f0 in dl_:
+    for y, xw, fw in loader:
         if step >= a.steps or time.time() - t0 > a.hours * 3600:
             break
         for o in (oG, oD):
             for pg in o.param_groups:
                 pg["lr"] = a.lr * sched(step)
-        y, x16, f0 = y.to(dev, non_blocking=True), x16.to(dev, non_blocking=True), f0.to(dev, non_blocking=True)
-        with torch.no_grad():
-            c = align_content(content_of(hubert, x16.to(next(hubert.parameters()).dtype)), T, CTXL)
-            e = frame_energy(x16, T, CTXL)
-        y_hat = G(c, f0, e)
+        y, xw, fw = y.to(DEV, non_blocking=True), xw.to(DEV, non_blocking=True), fw.to(DEV, non_blocking=True)
+        y_hat = generate(G, E, xw, fw)
         gan = step >= a.mel_only
         if gan:
             rp, gp, _, _ = mpd(y=y, y_hat=y_hat.detach())
@@ -139,20 +138,14 @@ def main():
         if step % 100 == 0:
             print(f"step {step} {' '.join(f'{k}={v:.3f}' for k, v in log.items())} lr={a.lr * sched(step):.2e} {(time.time() - t0) / 60:.0f}min", flush=True)
         if step % a.ckpt_every == 0:
-            torch.save({"G": G.state_dict(), "mpd": mpd.state_dict(), "mrd": mrd.state_dict(), "oG": oG.state_dict(), "oD": oD.state_dict(), "step": step}, f"{a.out}/last.pt.tmp")
-            os.replace(f"{a.out}/last.pt.tmp", f"{a.out}/last.pt")
-            torch.save(G.state_dict(), f"{a.out}/G.pt")
+            save()
         if step % a.eval_every == 0 and evals:
-            if tracker is None:
-                from f0 import F0Tracker
-                tracker = F0Tracker()
             G.eval()
             for name, x in evals:
-                for sh in (0, -12):
-                    sf.write(f"{a.out}/samples/{step:06d}_{name}_{sh:+d}.wav", convert(G, hubert, tracker, x, sh), SR)
+                for sh in a.shifts:
+                    sf.write(f"{a.out}/samples/{step:06d}_{name}_{sh:+g}.wav", convert(G, E, x, sh), SR)
             G.train()
-    torch.save({"G": G.state_dict(), "mpd": mpd.state_dict(), "mrd": mrd.state_dict(), "oG": oG.state_dict(), "oD": oD.state_dict(), "step": step}, f"{a.out}/last.pt")
-    torch.save(G.state_dict(), f"{a.out}/G.pt")
+    save()
     print("stopped at step", step, flush=True)
 
 
