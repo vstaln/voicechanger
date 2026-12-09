@@ -6,20 +6,20 @@ JOBS = {
         "slug": "vc-encoder",
         "title": "vc-encoder",
         "files": ["model.py", "f0.py", "train_encoder.py"],
+        "datasets": ["justsahil/libritts-r"],
         "run": """
 sh("pip install -q onnxruntime-gpu soundfile")
 import onnxruntime as ort
 print("ort providers", ort.get_available_providers(), flush=True)
 assert "CUDAExecutionProvider" in ort.get_available_providers(), "no CUDA EP for onnxruntime"
 fetch("https://huggingface.co/Scicom-intl/rmvpe-onnx/resolve/main/rmvpe.onnx", "/kaggle/code/models/rmvpe.onnx")
-if not os.path.exists("/tmp/libri/done"):
-    sh("mkdir -p /tmp/libri && curl -sL https://www.openslr.org/resources/141/train_clean_100.tar.gz | tar -xz -C /tmp/libri && touch /tmp/libri/done")
+libri = find("train-clean-100", dirs=True)[0]
 import glob
 prev = sorted(glob.glob("/kaggle/input/**/enc_last.pt", recursive=True))
 os.makedirs("/kaggle/working/out", exist_ok=True)
 if prev:
     sh(f"cp {prev[0]} /kaggle/working/out/")
-sh("cd /kaggle/code && python -u train_encoder.py /tmp/libri /tmp/vcwork /kaggle/working/out --hours 10.5")
+sh(f"cd /kaggle/code && python -u train_encoder.py {libri} /tmp/vcwork /kaggle/working/out --hours 10.5")
 """,
     },
     "generator": {
@@ -27,8 +27,9 @@ sh("cd /kaggle/code && python -u train_encoder.py /tmp/libri /tmp/vcwork /kaggle
         "title": "vc-generator",
         "files": ["model.py", "f0.py", "prep.py", "train.py", "fetch_data.py"] + ['.work/candidates/hifi-tts_6097/astralplane_05_leadbeater_0111.wav', '.work/candidates/hifi-tts_6097/bambatse_02_haggard_0023.wav', '.work/candidates/hifi-tts_9017/celebratedcrimesv1_15_dumas_0125.wav', '.work/candidates/hifi-tts_9017/dartagnan03part1_001_dumas_0003.wav'],
         "kernels": ["fartingpoop/vc-encoder"],
+        "datasets": ["fredrelec/hi-fi-tts-v0"],
         "run": """
-import glob, shutil, time
+import glob, json, shutil, time
 T0 = time.time()
 sh("pip install -q onnxruntime-gpu soundfile praat-parselmouth vocos pyarrow requests")
 fetch("https://huggingface.co/Scicom-intl/rmvpe-onnx/resolve/main/rmvpe.onnx", "/kaggle/code/models/rmvpe.onnx")
@@ -41,7 +42,24 @@ prev = sorted(glob.glob("/kaggle/input/**/data/index.tsv", recursive=True))
 if prev:
     data = os.path.dirname(prev[0])
 elif not os.path.exists(data + "/index.tsv"):
-    sh("cd /kaggle/code && python -u fetch_data.py /tmp/src --hours 6")
+    man = find("92_manifest_clean_train.json")
+    if man:
+        hifi = os.path.dirname(man[0])
+        for spk, cfg in [("92", "clean"), ("8051", "other"), ("9136", "other"), ("11614", "other"), ("11697", "other"), ("12787", "other")]:
+            out, tot = f"/tmp/src/hifi_{spk}", 0.0
+            os.makedirs(out, exist_ok=True)
+            for n, line in enumerate(open(f"{hifi}/{spk}_manifest_{cfg}_train.json")):
+                r = json.loads(line)
+                src = os.path.join(hifi, r["audio_filepath"])
+                assert os.path.exists(src), src
+                os.symlink(src, f"{out}/{n}{os.path.splitext(src)[1]}")
+                tot += r["duration"]
+                if tot > 6 * 3600:
+                    break
+            print("hifi", spk, f"{tot / 3600:.2f}h", flush=True)
+        sh("cd /kaggle/code && python -u fetch_data.py /tmp/src --speakers ''")
+    else:
+        sh("cd /kaggle/code && python -u fetch_data.py /tmp/src --hours 6")
     sh(f"cd /kaggle/code && python -u prep.py /tmp/src {data} --workers 4")
     shutil.rmtree("/tmp/src", ignore_errors=True)
 print(f"data ready {(time.time() - T0) / 60:.0f}min", flush=True)
@@ -58,6 +76,7 @@ sh(f"cd /kaggle/code && python -u train.py {data} /kaggle/working/out --encoder 
         "slug": "vc-encoder-smoke",
         "title": "vc-encoder-smoke",
         "files": ["model.py", "f0.py", "train_encoder.py"],
+        "datasets": ["justsahil/libritts-r"],
         "run": """
 sh("pip install -q onnxruntime-gpu soundfile")
 import onnxruntime as ort, time
@@ -65,11 +84,11 @@ print("ort providers", ort.get_available_providers(), flush=True)
 assert "CUDAExecutionProvider" in ort.get_available_providers(), "no CUDA EP for onnxruntime"
 fetch("https://huggingface.co/Scicom-intl/rmvpe-onnx/resolve/main/rmvpe.onnx", "/kaggle/code/models/rmvpe.onnx")
 t = time.time()
-sh("mkdir -p /tmp/libri && curl -sL https://www.openslr.org/resources/141/dev_clean.tar.gz | tar -xz -C /tmp/libri")
-print(f"download+extract {time.time() - t:.0f}s", flush=True)
+libri = find("dev-clean", dirs=True)[0]
+print("libri", libri, f"found in {time.time() - t:.0f}s", flush=True)
 sh("df -h /tmp /kaggle/working | cat; nvidia-smi --query-gpu=name,memory.total --format=csv")
 os.environ.update(VC_EVAL_EVERY="200", VC_KM_FILES="500")
-sh("cd /kaggle/code && python -u train_encoder.py /tmp/libri /tmp/vcwork /kaggle/working/out --steps 600 --hours 1.5")
+sh(f"cd /kaggle/code && python -u train_encoder.py {libri} /tmp/vcwork /kaggle/working/out --steps 600 --hours 1.5")
 """,
     },
 }
@@ -85,6 +104,25 @@ def fetch(url, dst):
 os.makedirs("/kaggle/code", exist_ok=True)
 tarfile.open(fileobj=io.BytesIO(base64.b64decode(CODE))).extractall("/kaggle/code")
 os.environ["PYTHONUNBUFFERED"] = "1"
+def find(name, dirs=False, root="/kaggle/input", depth=6):
+    hits, level = [], [root]
+    for _ in range(depth):
+        nxt = []
+        for d in level:
+            try:
+                ents = list(os.scandir(d))
+            except OSError:
+                continue
+            for e in ents:
+                if e.name == name and e.is_dir() == dirs:
+                    hits.append(e.path)
+                elif e.is_dir() and len(ents) < 300:
+                    nxt.append(e.path)
+        if hits:
+            return sorted(hits)
+        level = nxt
+    print("not found:", name, "inputs:", os.listdir(root), flush=True)
+    return []
 '''
 
 
