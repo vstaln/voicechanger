@@ -11,6 +11,7 @@ ENC_BINS = 342
 CONTENT_DIM = 256
 UNITS = 100
 PITCH_BINS = 360
+SPK_DIM = 16
 CENTS = 1997.3794084376191 + 20.0 * torch.arange(PITCH_BINS, dtype=torch.float32)
 KERNEL = 7
 
@@ -146,9 +147,10 @@ class Head(nn.Module):
 
 
 class Generator(nn.Module):
-    def __init__(self):
+    def __init__(self, n_spk=1):
         super().__init__()
-        self.backbone = Backbone(NMELS + CONTENT_DIM + 1, 512, 1536, 8)
+        self.spk = nn.Embedding(n_spk, SPK_DIM)
+        self.backbone = Backbone(NMELS + CONTENT_DIM + 1 + SPK_DIM, 512, 1536, 8)
         self.head = Head()
         self.register_buffer("fbank", mel_fbank(), persistent=False)
 
@@ -165,15 +167,19 @@ class Generator(nn.Module):
         mag = torch.sqrt(harm ** 2 + noise ** 2)
         return torch.log((mag @ self.fbank).clamp(min=1e-7)).transpose(1, 2)
 
-    def features(self, content, f0, energy):
-        return torch.cat([self.excitation(f0), content, energy], dim=1)
+    def voice(self, weights):
+        w = torch.as_tensor(weights, dtype=self.spk.weight.dtype, device=self.spk.weight.device)
+        return (w if w.dim() == 2 else w[None]) @ self.spk.weight
 
-    def forward(self, content, f0, energy, caches=None):
-        h, caches = self.backbone(self.features(content, f0, energy), caches)
+    def features(self, content, f0, energy, spk):
+        return torch.cat([self.excitation(f0), content, energy, spk[..., None].expand(-1, -1, content.shape[-1])], dim=1)
+
+    def forward(self, content, f0, energy, spk, caches=None):
+        h, caches = self.backbone(self.features(content, f0, energy, spk), caches)
         return h, caches
 
-    def synth(self, content, f0, energy):
-        return self.head(self(content, f0, energy)[0])
+    def synth(self, content, f0, energy, spk):
+        return self.head(self(content, f0, energy, spk)[0])
 
     @torch.no_grad()
     def load_vocos(self, state):
