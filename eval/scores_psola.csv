@@ -1,0 +1,7 @@
+system,clip,f0_median_hz,sim_target,sim_source,wer
+psola,hifi-tts_6097/astralplane_05_leadbeater_0111.wav,182.9,0.381,0.440,0.000
+psola,hifi-tts_6097/bambatse_02_haggard_0023.wav,197.2,0.392,0.442,0.000
+psola,hifi-tts_6097/swag_04_tompkins_0378.wav,204.2,0.462,0.387,0.000
+psola,hifi-tts_9017/celebratedcrimesv1_15_dumas_0125.wav,223.9,0.558,0.433,0.029
+psola,hifi-tts_9017/dartagnan03part1_001_dumas_0003.wav,191.6,0.573,0.401,0.027
+psola,hifi-tts_9017/historyofforestry_15_fernow_0129.wav,247.0,0.557,0.568,0.000

@@ -1,8 +1,10 @@
-import argparse, fcntl, subprocess, sys, threading, time
+import argparse, fcntl, shlex, subprocess, sys, threading, time
+from array import array
 
 DECODE = "ffmpeg -nostdin -loglevel error -probesize 32 -analyzeduration 0 -fflags nobuffer -f ogg -i pipe:0 -f s16le -ar 16000 -ac 1 pipe:1"
 ENCODE = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "s16le", "-ar", "16000", "-ac", "1", "-i", "pipe:0", "-c:a", "libopus", "-b:a", "32k", "-application", "voip", "-frame_duration", "20", "-flush_packets", "1", "-page_duration", "20000", "-f", "ogg", "pipe:1"]
 SERVER = DECODE + " | exec systemd-run --user --pipe --quiet --collect --slice=erdos.slice -p MemoryMax=8G ~/vc/cosyvoice3/.venv/bin/python -u ~/vc/cosyvoice3/cv3_live.py --serve"
+RVC_SERVER = DECODE.replace("-ar 16000", "-ar 48000") + " | exec systemd-run --user --pipe --quiet --collect --slice=erdos.slice -p MemoryMax=8G ~/vc/rvc/applio/.venv/bin/python -u ~/vc/rvc/rvc_live.py --serve"
 FRAME = 960
 
 
@@ -19,13 +21,22 @@ def main():
     p.add_argument("--mic", help="PulseAudio source to record from (default: system default)")
     p.add_argument("--buffer", type=float, default=0.4, help="playback cushion in seconds")
     p.add_argument("--max-lag", type=float, default=2.2, help="drop audio once the cushion grows past this")
+    p.add_argument("--engine", choices=["cv3", "rvc"], default="cv3", help="CosyVoice 3 or RVC on maid")
+    p.add_argument("--model", help="RVC .pth path on maid (rvc only)")
+    p.add_argument("--index", help="RVC .index path on maid (rvc only)")
+    p.add_argument("--pitch", type=int, default=12, help="RVC pitch shift in semitones (rvc only)")
     a = p.parse_args()
+    if a.engine == "rvc" and not a.model:
+        p.error("--engine rvc needs --model")
+    server, name = SERVER, "CosyVoice 3"
+    if a.engine == "rvc":
+        server, name = RVC_SERVER + f" --model {shlex.quote(a.model)} --pitch {a.pitch}" + (f" --index {shlex.quote(a.index)}" if a.index else ""), "RVC"
     ensure_devices()
     rec_cmd = ["parec", "--raw", "--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=20"]
     if a.mic:
         rec_cmd.append(f"--device={a.mic}")
-    srv = subprocess.Popen(["ssh", "-T", "-o", "Compression=no", "-o", "ServerAliveInterval=5", "maid", SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    print("[live] loading CosyVoice 3 on maid (about 30 s)...", file=sys.stderr, flush=True)
+    srv = subprocess.Popen(["ssh", "-T", "-o", "Compression=no", "-o", "ServerAliveInterval=5", "maid", server], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    print(f"[live] loading {name} on maid (about 30 s)...", file=sys.stderr, flush=True)
     for line in srv.stderr:
         if line.strip() == b"READY":
             break
@@ -80,6 +91,9 @@ def main():
                 if primed and len(buf) >= FRAME * 2:
                     chunk = bytes(buf[:FRAME * 2])
                     del buf[:FRAME * 2]
+                    while len(buf) >= cushion + FRAME * 2 and max(map(abs, array("h", chunk))) < 500:
+                        chunk = bytes(buf[:FRAME * 2])
+                        del buf[:FRAME * 2]
                 else:
                     chunk = None
                     if primed and not buf:
