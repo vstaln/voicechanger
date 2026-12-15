@@ -17,9 +17,11 @@ A live voice changer. The laptop records the microphone, encodes it with Opus at
 
 The client reaches the GPU machine through an SSH host alias called `maid`. On that machine, CosyVoice 3 is checked out at `~/vc/cosyvoice3/repo` with its weights in `~/vc/cosyvoice3/model`, Applio lives at `~/vc/rvc/applio`, and each has its own `.venv`. Copy `cv3_live.py` to `~/vc/cosyvoice3/` and `rvc_live.py` to `~/vc/rvc/`. The laptop needs PulseAudio or PipeWire (`pactl`, `parec`, `pacat`) and ffmpeg built with libopus.
 
+CosyVoice 3 copies the voice of a short reference clip. `cv3_live.py` reads it from `~/vc/seedvc/in/ref/hifi-tts_92/scarletletter_10_hawthorne_0419.wav`, so put your target clip there or change the `--ref` default. For RVC, download `narrator_200e_26200s.pth` and `narrator.index` from the [model page](https://huggingface.co/vstalingrady/rvc-narrator) into `~/vc/rvc/models/` on the GPU machine.
+
 ```
 python live.py
-python live.py --engine rvc --model ~/vc/rvc/models/narrator.pth --index ~/vc/rvc/models/narrator.index
+python live.py --engine rvc --model ~/vc/rvc/models/narrator_200e_26200s.pth --index ~/vc/rvc/models/narrator.index
 python discord_live_vc.py
 ```
 
